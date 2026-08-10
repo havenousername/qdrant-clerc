@@ -626,3 +626,47 @@ class DocumentIndexer(BaseIndexer[Document]):
 
     def item_payload(self, item: Document) -> dict[str, Any]:
         return {"doc_id": item.doc_id, "text": item.text}
+
+
+def backfill_payload_field(
+    client: QdrantClient,
+    collection_name: str,
+    field: str,
+    values: dict[int | str, Any],
+    ops_per_request: int = 500,
+    index_schema: models.PayloadSchemaType | None = models.PayloadSchemaType.KEYWORD,
+) -> None:
+    """Set `field` on already-uploaded points and optionally index it.
+
+    `values` maps point id -> field value (e.g. `{int(pid): did}` from
+    `load_pid2did`). Points sharing a value are updated in one SetPayload
+    operation, so the request count scales with distinct values, not points
+    (hashable values only; lists are grouped via their tuple form). Existing
+    payload keys are untouched; re-running is a harmless overwrite. A keyword
+    index is what makes the field usable as a `group_by` target; pass
+    `index_schema=None` to skip indexing.
+    """
+    by_value: dict[Any, list[int | str]] = defaultdict(list)
+    for point_id, value in values.items():
+        key = tuple(value) if isinstance(value, list) else value
+        by_value[key].append(point_id)
+    operations = [
+        models.SetPayloadOperation(
+            set_payload=models.SetPayload(
+                payload={field: list(key) if isinstance(key, tuple) else key},
+                points=points,
+            )
+        )
+        for key, points in by_value.items()
+    ]
+    chunks = list(_chunked(operations, ops_per_request))
+    for chunk in tqdm(chunks, desc=f"payload:{field}"):
+        client.batch_update_points(
+            collection_name=collection_name, update_operations=chunk, wait=True
+        )
+    if index_schema is not None:
+        client.create_payload_index(
+            collection_name=collection_name,
+            field_name=field,
+            field_schema=index_schema,
+        )
