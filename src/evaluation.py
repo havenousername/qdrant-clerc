@@ -1,6 +1,11 @@
+import hashlib
+import json
 import logging
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from enum import StrEnum
-from typing import Literal
+from pathlib import Path
+from typing import Any, Literal
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict
@@ -39,6 +44,9 @@ class RetrievalMetric(StrEnum):
     NDCG_100 = "ndcg@100"
     MRR_100 = "mrr@100"
     RECALL_100 = "recall@100"
+    NDCG_50 = "ndcg@50"
+    MRR_50 = "mrr@50"
+    RECALL_50 = "recall@50"
 
 
 DEFAULT_METRICS = [
@@ -67,6 +75,117 @@ def _max_cutoff(metrics: list[RetrievalMetric]) -> int:
     return max(int(m.value.split("@")[1]) for m in metrics)
 
 
+class CachedRun(BaseModel):
+    """One stored retrieval run: per-query doc scores plus identity context.
+
+    `fingerprint` is the searcher identity the run was built with (kept
+    readable for debugging), `top_k` the retrieval depth of every entry, and
+    `points_count` the collection size at build time (0 = unknown).
+    """
+
+    fingerprint: dict[str, Any]
+    top_k: int
+    points_count: int = 0
+    run: dict[str, dict[str, float]] = {}
+
+
+class RunCache:
+    """Disk-backed cache of retrieval runs keyed by searcher fingerprint.
+
+    One JSON file per fingerprint under `cache_dir`, so runs survive kernel
+    restarts. Written atomically via tmp-then-rename.
+    """
+
+    def __init__(self, cache_dir: str | Path = "./.eval_cache") -> None:
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def _path(self, fingerprint: dict[str, Any]) -> Path:
+        canonical = json.dumps(fingerprint, sort_keys=True)
+        digest = hashlib.sha256(canonical.encode()).hexdigest()[:16]
+        return self.cache_dir / f"run_{digest}.json"
+
+    def load(self, fingerprint: dict[str, Any]) -> CachedRun | None:
+        path = self._path(fingerprint)
+        if not path.exists():
+            return None
+        return CachedRun.model_validate_json(path.read_text())
+
+    def save(self, entry: CachedRun) -> None:
+        path = self._path(entry.fingerprint)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(entry.model_dump_json())
+        tmp.replace(path)
+
+
+def _fetch_run(
+    searcher: Searcher,
+    data: ClercSplit,
+    query_ids: list[str],
+    top_k: int,
+    desc: str = "search",
+    qrels: dict[str, dict[str, int]] | None = None,
+    metrics: list[RetrievalMetric] | None = None,
+    parallel: int = 1,
+    cache: "RunCache | None" = None,
+    refresh: bool = False,
+) -> dict[str, dict[str, float]]:
+    """`_build_run` behind an optional read-through RunCache.
+
+    Cached queries are reused; only missing ones are searched, at the cached
+    depth so an entry stays uniform. An entry is discarded when it is
+    shallower than `top_k` or the collection point count changed since it was
+    built. `refresh=True` ignores the cached entry entirely.
+    """
+    if cache is None:
+        return _build_run(
+            searcher,
+            data,
+            query_ids,
+            top_k,
+            desc=desc,
+            qrels=qrels,
+            metrics=metrics,
+            parallel=parallel,
+        )
+
+    fingerprint = searcher.fingerprint()
+    points_count = searcher.collection_points_count()
+    entry = None if refresh else cache.load(fingerprint)
+    if entry is not None and (
+        entry.top_k < top_k
+        or (entry.points_count and points_count and entry.points_count != points_count)
+    ):
+        logger.info(
+            f"{desc}: cached run discarded (top_k {entry.top_k} < {top_k} "
+            f"or collection changed {entry.points_count} -> {points_count})"
+        )
+        entry = None
+    if entry is None:
+        entry = CachedRun(
+            fingerprint=fingerprint, top_k=top_k, points_count=points_count
+        )
+
+    missing = [qid for qid in query_ids if qid not in entry.run]
+    cached = len(query_ids) - len(missing)
+    if cached:
+        logger.info(f"{desc}: {cached}/{len(query_ids)} queries from cache")
+    if missing:
+        new_run = _build_run(
+            searcher,
+            data,
+            missing,
+            entry.top_k,
+            desc=desc,
+            qrels=qrels,
+            metrics=metrics,
+            parallel=parallel,
+        )
+        entry.run.update(new_run)
+        cache.save(entry)
+    return {qid: entry.run[qid] for qid in query_ids}
+
+
 def _build_run(
     searcher: Searcher,
     data: ClercSplit,
@@ -76,30 +195,53 @@ def _build_run(
     qrels: dict[str, dict[str, int]] | None = None,
     metrics: list[RetrievalMetric] | None = None,
     progress_every: int = 50,
+    parallel: int = 1,
 ) -> dict[str, dict[str, float]]:
     """Run every query through `searcher` and collect doc_id->score maps.
 
     When `qrels` and `metrics` are given, running metric values over the
     queries processed so far are shown on the progress bar (refreshed every
     `progress_every` queries), so long evaluations are observable mid-flight.
+
+    `parallel` > 1 keeps that many searches in flight on a thread pool —
+    searches are network round trips, so wall time drops near-linearly.
+    Warm up API-embedded slots first (`searcher.warm_up`) so threads hit the
+    query-vector cache instead of issuing concurrent embedding calls.
     """
-    run_dict: dict[str, dict[str, float]] = {}
-    progress = tqdm(query_ids, desc=desc)
-    for i, qid in enumerate(progress, start=1):
+
+    def _search_one(qid: str) -> tuple[str, dict[str, float]]:
         hits = searcher.search(data.queries[qid].query, limit=top_k)
-        run_dict[qid] = {hit.doc_id: hit.score for hit in hits}
-        if (
-            qrels is not None
-            and metrics is not None
-            and (i % progress_every == 0 or i == len(query_ids))
-        ):
-            partial_qrels = Qrels({q: qrels[q] for q in run_dict})
-            scores = evaluate(
-                partial_qrels, Run(dict(run_dict)), [m.value for m in metrics]
-            )
-            if isinstance(scores, float):
-                scores = {metrics[0].value: scores}
-            progress.set_postfix({k: f"{v:.3f}" for k, v in scores.items()})
+        return qid, {hit.doc_id: hit.score for hit in hits}
+
+    run_dict: dict[str, dict[str, float]] = {}
+    progress = tqdm(total=len(query_ids), desc=desc)
+
+    def _consume(results: Iterable[tuple[str, dict[str, float]]]) -> None:
+        for i, (qid, doc_scores) in enumerate(results, start=1):
+            run_dict[qid] = doc_scores
+            progress.update(1)
+            if (
+                qrels is not None
+                and metrics is not None
+                and (i % progress_every == 0 or i == len(query_ids))
+            ):
+                partial_qrels = Qrels({q: qrels[q] for q in run_dict})
+                partial = evaluate(
+                    partial_qrels, Run(dict(run_dict)), [m.value for m in metrics]
+                )
+                if isinstance(partial, float):
+                    partial = {metrics[0].value: partial}
+                progress.set_postfix({k: f"{v:.3f}" for k, v in partial.items()})
+
+    try:
+        if parallel <= 1:
+            _consume(_search_one(qid) for qid in query_ids)
+        else:
+            with ThreadPoolExecutor(max_workers=parallel) as executor:
+                futures = [executor.submit(_search_one, qid) for qid in query_ids]
+                _consume(future.result() for future in as_completed(futures))
+    finally:
+        progress.close()
     return run_dict
 
 def evaluate_retrieval(
@@ -109,6 +251,9 @@ def evaluate_retrieval(
     metrics: list[RetrievalMetric] = DEFAULT_METRICS,
     top_k: int = 10,
     limit: int | None = None,
+    parallel: int = 1,
+    cache: RunCache | None = None,
+    refresh: bool = False,
 ) -> RetrievalReport:
     """Run every query through `searcher` and score against CLERC qrels.
 
@@ -122,8 +267,16 @@ def evaluate_retrieval(
         query_ids = query_ids[:limit]
 
     qrels_dict = {qid: {did: 1 for did in data.qrels[qid]} for qid in query_ids}
-    run_dict = _build_run(
-        searcher, data, query_ids, top_k, qrels=qrels_dict, metrics=metrics
+    run_dict = _fetch_run(
+        searcher,
+        data,
+        query_ids,
+        top_k,
+        qrels=qrels_dict,
+        metrics=metrics,
+        parallel=parallel,
+        cache=cache,
+        refresh=refresh,
     )
 
     scores = evaluate(Qrels(qrels_dict), Run(run_dict), [m.value for m in metrics])
@@ -174,6 +327,9 @@ def evaluate_retrieval_graded(
     limit: int | None = None,
     positive_grade: int = 2,
     sibling_grade: int = 1,
+    parallel: int = 1,
+    cache: RunCache | None = None,
+    refresh: bool = False,
 ) -> RetrievalReport:
     """Sibling-aware variant of `evaluate_retrieval`; same report, graded qrels.
 
@@ -190,8 +346,16 @@ def evaluate_retrieval_graded(
 
     graded = build_sibling_qrels(data, pid2did, positive_grade, sibling_grade)
     qrels_dict = {qid: graded[qid] for qid in query_ids}
-    run_dict = _build_run(
-        searcher, data, query_ids, top_k, qrels=qrels_dict, metrics=metrics
+    run_dict = _fetch_run(
+        searcher,
+        data,
+        query_ids,
+        top_k,
+        qrels=qrels_dict,
+        metrics=metrics,
+        parallel=parallel,
+        cache=cache,
+        refresh=refresh,
     )
 
     scores = evaluate(Qrels(qrels_dict), Run(run_dict), [m.value for m in metrics])
@@ -411,6 +575,9 @@ def compare_pair(
     n_permutations: int = 10000,
     ci_level: float = 0.95,
     random_seed: int = 42,
+    parallel: int = 1,
+    cache: RunCache | None = None,
+    refresh: bool = False,
 ) -> PairwiseComparisonReport:
     """Detailed pairwise comparison: mean delta, bootstrap CI, permutation p, win rate.
 
@@ -431,7 +598,16 @@ def compare_pair(
     metric_names = [m.value for m in metrics]
     per_query: dict[str, dict[str, np.ndarray]] = {}
     for name, searcher in searchers.items():
-        run_dict = _build_run(searcher, data, query_ids, top_k, desc=f"search:{name}")
+        run_dict = _fetch_run(
+            searcher,
+            data,
+            query_ids,
+            top_k,
+            desc=f"search:{name}",
+            parallel=parallel,
+            cache=cache,
+            refresh=refresh,
+        )
         run = Run(run_dict)
         run.name = name
         per_query[name] = evaluate(qrels, run, metric_names, return_mean=False)
@@ -485,6 +661,9 @@ def compare_retrievers(
     stat_test: str = "fisher",
     max_p: float = 0.05,
     limit: int | None = None,
+    parallel: int = 1,
+    cache: RunCache | None = None,
+    refresh: bool = False,
 ) -> Report:
     """Run every searcher over the same queries and pairwise-compare with ranx.
 
@@ -501,7 +680,16 @@ def compare_retrievers(
 
     runs: list[Run] = []
     for name, searcher in searchers.items():
-        run_dict = _build_run(searcher, data, query_ids, top_k, desc=f"search:{name}")
+        run_dict = _fetch_run(
+            searcher,
+            data,
+            query_ids,
+            top_k,
+            desc=f"search:{name}",
+            parallel=parallel,
+            cache=cache,
+            refresh=refresh,
+        )
         run = Run(run_dict)
         run.name = name
         runs.append(run)
