@@ -1,3 +1,5 @@
+import hashlib
+import json
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
@@ -17,6 +19,7 @@ from qdrant_client.models import (
 )
 from sentence_transformers import SentenceTransformer
 
+from src.boost_rerankers import Reranker
 from src.encoder import OpenRouterEncoder
 from src.indexing import EmbeddingConfig
 from src.ngram_analysis import NgramSparseEncoder
@@ -452,6 +455,136 @@ class HybridSearcher(Searcher):
 
     def _warm_up_configs(self) -> list[EmbeddingConfig]:
         return self.embeddings
+
+
+class GroupedHybridSearcher(HybridSearcher):
+    """Hybrid fusion with server-side document grouping (Qdrant groups API).
+
+    Same fused prefetches as HybridSearcher, but the server collapses the
+    fused list to the best `group_size` passage(s) per `group_by` payload
+    value before applying `limit` — top-`limit` holds distinct documents
+    natively, no client-side oversampling (cf. UniqueDocSearcher). The
+    `group_by` field must exist on the points with a keyword index
+    (see `indexing.backfill_payload_field`).
+    """
+
+    def __init__(
+        self,
+        client: QdrantClient,
+        collection_name: str,
+        embeddings: list[EmbeddingConfig],
+        group_by: str = "did",
+        group_size: int = 1,
+        fusion: Fusion = Fusion.RRF,
+        prefetch_multiplier: int = 5,
+    ) -> None:
+        super().__init__(
+            client, collection_name, embeddings, fusion, prefetch_multiplier
+        )
+        self.group_by = group_by
+        self.group_size = group_size
+
+    def search(self, query: str, limit: int = 10) -> list[SearchHit]:
+        prefetch_limit = limit * self.prefetch_multiplier
+        prefetches = [
+            self._build_prefetch(cfg, query, prefetch_limit)
+            for cfg in self.embeddings
+        ]
+        result = self.client.query_points_groups(
+            collection_name=self.collection_name,
+            prefetch=prefetches,
+            query=FusionQuery(fusion=self.fusion),
+            group_by=self.group_by,
+            group_size=self.group_size,
+            limit=limit,
+            with_payload=True,
+        )
+        points = [hit for group in result.groups for hit in group.hits]
+        return self._hits_from_points(points)
+
+    def fingerprint(self) -> dict[str, Any]:
+        return {
+            **super().fingerprint(),
+            "group_by": self.group_by,
+            "group_size": self.group_size,
+        }
+
+
+class FormulaGroupedSearcher(GroupedHybridSearcher):
+    """`GroupedHybridSearcher` whose top-level query is built by a `Reranker`.
+
+    Prefetches, grouping and payload handling are inherited unchanged; only
+    the merge step differs — the injected `Reranker.build(query)` produces
+    the top-level `FormulaQuery` or `FusionQuery` per-query, giving
+    query-dependent boosts (citation overlap, phrase match, ...) access to
+    the raw query text at search time.
+
+    When the reranker returns a `FusionQuery` (baseline or empty-boost
+    fallback), the parent's flat multi-prefetch layout is used. When it
+    returns a `FormulaQuery`, the sub-prefetches are wrapped in one nested
+    `Prefetch` that fuses them via `self.fusion`, so the formula's
+    `$score` refers to a single well-defined merged score rather than an
+    ambiguous multi-prefetch context.
+
+    Named prefetch scores (e.g. `$score[dense]` vs `$score[bm25]`) are not
+    yet supported by the Qdrant Python client's `Prefetch` model, so
+    formulas that need per-vector-slot scores would require a subclass
+    that emits one prefetch per slot and references them differently.
+    """
+
+    def __init__(
+        self,
+        client: QdrantClient,
+        collection_name: str,
+        embeddings: list[EmbeddingConfig],
+        reranker: Reranker,
+        group_by: str = "did",
+        group_size: int = 1,
+        fusion: Fusion = Fusion.RRF,
+        prefetch_multiplier: int = 5,
+    ) -> None:
+        super().__init__(
+            client=client,
+            collection_name=collection_name,
+            embeddings=embeddings,
+            group_by=group_by,
+            group_size=group_size,
+            fusion=fusion,
+            prefetch_multiplier=prefetch_multiplier,
+        )
+        self.reranker = reranker
+
+    def search(self, query: str, limit: int = 10) -> list[SearchHit]:
+        prefetch_limit = limit * self.prefetch_multiplier
+        sub_prefetches = [
+            self._build_prefetch(cfg, query, prefetch_limit)
+            for cfg in self.embeddings
+        ]
+        top_query = self.reranker.build(query)
+        if isinstance(top_query, FusionQuery):
+            prefetch_arg: list[Prefetch] = sub_prefetches
+        else:
+            prefetch_arg = [
+                Prefetch(
+                    prefetch=sub_prefetches,
+                    query=FusionQuery(fusion=self.fusion),
+                    limit=prefetch_limit,
+                )
+            ]
+        result = self.client.query_points_groups(
+            collection_name=self.collection_name,
+            prefetch=prefetch_arg,
+            query=top_query,
+            group_by=self.group_by,
+            group_size=self.group_size,
+            limit=limit,
+            with_payload=True,
+        )
+        points = [hit for group in result.groups for hit in group.hits]
+        return self._hits_from_points(points)
+
+    def fingerprint(self) -> dict[str, Any]:
+        return {**super().fingerprint(), "reranker": self.reranker.model_dump()}
 
 
 class HybridRerankSearcher(Searcher):
