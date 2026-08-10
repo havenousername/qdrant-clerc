@@ -66,6 +66,21 @@ class NgramStats:
         self.b = b
         self._default_idf = math.log(1 + (corpus_size + 0.5) / 0.5)
 
+    def fingerprint(self) -> dict[str, float | int]:
+        """Identity of the statistics: BM25 params plus corpus-derived scalars.
+
+        The IDF table is summarized by its size — tables built from the same
+        corpus, queries, and params are identical.
+        """
+        return {
+            "max_n": self.max_n,
+            "k1": self.k1,
+            "b": self.b,
+            "mean_tokens": self.mean_tokens,
+            "corpus_size": self.corpus_size,
+            "vocab_size": len(self.idf),
+        }
+
     @classmethod
     def build(
         cls,

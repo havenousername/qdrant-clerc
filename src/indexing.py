@@ -2,6 +2,7 @@ import logging
 import pickle
 import time
 from abc import ABC, abstractmethod
+from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -159,6 +160,18 @@ class EmbeddingConfig(BaseModel):
                 "keep sparse/late-interaction slots on fastembed."
             )
         return self
+
+    def fingerprint(self) -> dict[str, Any]:
+        """Cache-identity view of the config: the full dump plus `doc_options`
+        with secret-looking entries dropped, since options like ngram params or
+        `dimensions` change retrieval results while API keys do not."""
+        data = self.model_dump(mode="json")
+        data["doc_options"] = {
+            k: v
+            for k, v in (self.doc_options or {}).items()
+            if "key" not in k.lower()
+        }
+        return data
 
     def openrouter_encoder_kwargs(self) -> dict[str, Any]:
         """Split doc_options into the encoder's api_key + request options."""

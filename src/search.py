@@ -78,6 +78,18 @@ class Searcher(ABC):
     def search(self, query: str, limit: int = 10) -> list[SearchHit]:
         """Return the top-`limit` hits ranked by relevance to `query`."""
 
+    @abstractmethod
+    def fingerprint(self) -> dict[str, Any]:
+        """Identity of every configuration choice that shapes search results.
+
+        Two searchers with equal fingerprints are assumed to return identical
+        hits for the same query.
+        """
+
+    def collection_points_count(self) -> int:
+        """Number of points in the backing collection; 0 when unknown."""
+        return 0
+
     def warm_up(
         self,
         queries: Sequence[str],
@@ -257,6 +269,20 @@ class UniqueDocSearcher(Searcher):
         hits = self._retriever.search(query, limit=limit * self.oversample)
         return dedupe_by_document(hits, self._pid2did, limit=limit)
 
+    def fingerprint(self) -> dict[str, Any]:
+        mapping_digest = hashlib.sha256(
+            json.dumps(sorted(self._pid2did.items())).encode()
+        ).hexdigest()[:16]
+        return {
+            "class": type(self).__name__,
+            "oversample": self.oversample,
+            "pid2did": mapping_digest,
+            "retriever": self._retriever.fingerprint(),
+        }
+
+    def collection_points_count(self) -> int:
+        return self._retriever.collection_points_count()
+
     def warm_up(
         self,
         queries: Sequence[str],
@@ -301,6 +327,16 @@ class DenseSearcher(Searcher):
         )
         return self._hits_from_points(result.points)
 
+    def fingerprint(self) -> dict[str, Any]:
+        return {
+            "class": type(self).__name__,
+            "collection": self.collection_name,
+            "embedding": self.embedding.fingerprint(),
+        }
+
+    def collection_points_count(self) -> int:
+        return self.client.get_collection(self.collection_name).points_count or 0
+
     def _warm_up_configs(self) -> list[EmbeddingConfig]:
         return [self.embedding]
 
@@ -336,6 +372,16 @@ class SparseSearcher(Searcher):
             with_payload=True,
         )
         return self._hits_from_points(result.points)
+
+    def fingerprint(self) -> dict[str, Any]:
+        return {
+            "class": type(self).__name__,
+            "collection": self.collection_name,
+            "embedding": self.embedding.fingerprint(),
+        }
+
+    def collection_points_count(self) -> int:
+        return self.client.get_collection(self.collection_name).points_count or 0
 
 class HybridSearcher(Searcher):
     """Fused search across multiple named-vector slots via Qdrant's Query API.
@@ -382,6 +428,18 @@ class HybridSearcher(Searcher):
             with_payload=True,
         )
         return self._hits_from_points(result.points)
+
+    def fingerprint(self) -> dict[str, Any]:
+        return {
+            "class": type(self).__name__,
+            "collection": self.collection_name,
+            "embeddings": [cfg.fingerprint() for cfg in self.embeddings],
+            "fusion": str(self.fusion.value),
+            "prefetch_multiplier": self.prefetch_multiplier,
+        }
+
+    def collection_points_count(self) -> int:
+        return self.client.get_collection(self.collection_name).points_count or 0
 
     def _build_prefetch(
         self, cfg: EmbeddingConfig, query: str, limit: int
@@ -447,6 +505,19 @@ class HybridRerankSearcher(Searcher):
             with_payload=True,
         )
         return self._hits_from_points(result.points)
+
+    def fingerprint(self) -> dict[str, Any]:
+        return {
+            "class": type(self).__name__,
+            "collection": self.collection_name,
+            "prefetch": [cfg.fingerprint() for cfg in self.prefetch],
+            "rerank": self.rerank.fingerprint(),
+            "fusion": str(self.fusion.value),
+            "prefetch_multiplier": self.prefetch_multiplier,
+        }
+
+    def collection_points_count(self) -> int:
+        return self.client.get_collection(self.collection_name).points_count or 0
 
     def _as_prefetch(
         self, cfg: EmbeddingConfig, query: str, limit: int

@@ -1,3 +1,5 @@
+import hashlib
+import json
 import logging
 import os
 from abc import ABC, abstractmethod
@@ -33,6 +35,20 @@ class RerankStrategy(ABC):
     @abstractmethod
     def rerank(self, query: str, hits: list[SearchHit]) -> list[SearchHit]:
         """Return hits re-scored and reordered. Does not truncate."""
+
+    def fingerprint(self) -> dict[str, Any]:
+        """Identity of every configuration choice that shapes scoring.
+
+        Default: class name plus all public scalar attributes. Strategies
+        whose identity lives in private or non-scalar state (stats objects,
+        wrapped scorers) must override.
+        """
+        params = {
+            k: v
+            for k, v in vars(self).items()
+            if not k.startswith("_") and isinstance(v, (str, int, float, bool))
+        }
+        return {"class": type(self).__name__, **params}
 
 
 class CrossEncoderStrategy(RerankStrategy):
@@ -214,6 +230,9 @@ class NgramBM25Strategy(RerankStrategy):
     def __init__(self, stats: NgramStats) -> None:
         self._stats = stats
 
+    def fingerprint(self) -> dict[str, Any]:
+        return {"class": type(self).__name__, "stats": self._stats.fingerprint()}
+
     def rerank(self, query: str, hits: list[SearchHit]) -> list[SearchHit]:
         if not hits:
             return []
@@ -244,6 +263,13 @@ class FusedNgramStrategy(RerankStrategy):
     def __init__(self, stats: NgramStats, rrf_k: int = 60) -> None:
         self._stats = stats
         self.rrf_k = rrf_k
+
+    def fingerprint(self) -> dict[str, Any]:
+        return {
+            "class": type(self).__name__,
+            "rrf_k": self.rrf_k,
+            "stats": self._stats.fingerprint(),
+        }
 
     def rerank(self, query: str, hits: list[SearchHit]) -> list[SearchHit]:
         if not hits:
@@ -348,6 +374,17 @@ class SiblingExpansionStrategy(RerankStrategy):
         self._pid2did = pid2did
         self._did_to_pids = build_did_to_pids(corpus, pid2did)
 
+    def fingerprint(self) -> dict[str, Any]:
+        mapping_digest = hashlib.sha256(
+            json.dumps(sorted(self._pid2did.items())).encode()
+        ).hexdigest()[:16]
+        return {
+            "class": type(self).__name__,
+            "scorer": self._scorer.fingerprint(),
+            "corpus_size": len(self._corpus),
+            "pid2did": mapping_digest,
+        }
+
     def rerank(self, query: str, hits: list[SearchHit]) -> list[SearchHit]:
         if not hits:
             return []
@@ -392,6 +429,17 @@ class Reranker(Searcher):
 
     def get_strategy(self) -> RerankStrategy:
         return self._strategy
+
+    def fingerprint(self) -> dict[str, Any]:
+        return {
+            "class": type(self).__name__,
+            "multiplier": self.multiplier,
+            "strategy": self._strategy.fingerprint(),
+            "retriever": self._retriever.fingerprint(),
+        }
+
+    def collection_points_count(self) -> int:
+        return self._retriever.collection_points_count()
 
     def search(self, query: str, limit: int = 10) -> list[SearchHit]:
         hits = self._retriever.search(query, limit=limit * self.multiplier)
