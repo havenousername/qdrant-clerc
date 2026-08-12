@@ -5,6 +5,7 @@ import os
 from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Sequence
+from difflib import SequenceMatcher
 from typing import Any, ClassVar
 
 import httpx
@@ -13,11 +14,14 @@ from fastembed import LateInteractionTextEmbedding
 from fastembed.rerank.cross_encoder import TextCrossEncoder
 from qdrant_client import QdrantClient, models
 
+from src.boost_rerankers import _extract_reporter_citations
 from src.dataset import Document
+from src.date_analysis import max_cite_year
 from src.doc_mapping import build_did_to_pids
 from src.encoder import post_with_retry
 from src.ngram_analysis import NgramStats, ngrams, tokenize
 from src.search import Searcher, SearchHit, dedupe_by_document
+from src.span_analysis import focal_window, norm_tokens, span_scores
 
 logger = logging.getLogger(__name__)
 
@@ -294,6 +298,192 @@ class FusedNgramStrategy(RerankStrategy):
         return [
             hits[i].model_copy(update={"score": score}) for score, i in fused
         ]
+
+
+class DateDemotionStrategy(RerankStrategy):
+    """Demotion-only temporal-precedence reranking.
+
+    A cited case is decided no later than the opinion citing it, so a
+    candidate whose max cited year (proxy lower bound, `max_cite_year`)
+    exceeds the query's by more than `margin` years cites material the
+    citing opinion could not have known. Violators drop below every
+    non-violator, keeping their relative order; nothing is promoted past a
+    non-violator, undated candidates are never touched, and a query without
+    an extractable year leaves the ranking unchanged. The only harm path is
+    a falsely demoted gold — the proxy-noise rate measured per margin by
+    `analyze_date_signal` (7.6% at margin 2, 5.3% at margin 5).
+    """
+
+    name: ClassVar[str] = "DateDemotion"
+    DEMOTION: ClassVar[float] = 1_000.0
+
+    def __init__(self, margin: int = 2) -> None:
+        self.margin = margin
+
+    def rerank(self, query: str, hits: list[SearchHit]) -> list[SearchHit]:
+        if not hits:
+            return []
+        query_year = max_cite_year(query)
+        if query_year == 0:
+            return list(hits)
+        cutoff = query_year + self.margin
+        rescored = []
+        for hit in hits:
+            year = max_cite_year(hit.text)
+            if year > cutoff:
+                hit = hit.model_copy(update={"score": hit.score - self.DEMOTION})
+            rescored.append(hit)
+        rescored.sort(key=lambda h: h.score, reverse=True)
+        return rescored
+
+
+class SpanPromotionStrategy(RerankStrategy):
+    """Promotion-only fuzzy span override — the mirror of `DateDemotionStrategy`.
+
+    A candidate sharing a contiguous run of >= `min_block` normalized tokens
+    with the focal window around the query's REDACTED slot jumps above every
+    non-matching candidate; matching candidates keep their relative incoming
+    order, everything else is untouched, and a query yielding no matches
+    leaves the ranking unchanged. The high threshold is the point: the span
+    diagnostic's conditional precision peaks on long runs, while the
+    RRF-voter variant (`SpanMatchStrategy`) gave weak co-citation echo the
+    same voting power as real quotes.
+    """
+
+    name: ClassVar[str] = "SpanPromotion"
+    PROMOTION: ClassVar[float] = 1_000.0
+
+    def __init__(self, window_radius: int = 60, min_block: int = 15) -> None:
+        self.window_radius = window_radius
+        self.min_block = min_block
+
+    def rerank(self, query: str, hits: list[SearchHit]) -> list[SearchHit]:
+        if not hits:
+            return []
+        matcher = SequenceMatcher(None, autojunk=False)
+        matcher.set_seq2(focal_window(norm_tokens(query), self.window_radius))
+        rescored = []
+        for hit in hits:
+            matcher.set_seq1(norm_tokens(hit.text))
+            longest = max(
+                (b.size for b in matcher.get_matching_blocks()), default=0
+            )
+            if longest >= self.min_block:
+                hit = hit.model_copy(update={"score": hit.score + self.PROMOTION})
+            rescored.append(hit)
+        rescored.sort(key=lambda h: h.score, reverse=True)
+        return rescored
+
+
+class CitationDemotionStrategy(RerankStrategy):
+    """Demotion-only co-citation reranking.
+
+    The query's visible reporter citations are its *flanking* cites — known
+    non-targets, since the target citation is the redacted one. A candidate
+    whose text shares >= `min_shared` of them reads as co-citing echo: a
+    sibling opinion citing the same authorities rather than the authority
+    itself. Same mechanism as `DateDemotionStrategy`: matches drop below all
+    non-matches keeping relative order, nothing is promoted or removed, and
+    a query with no extractable citations leaves the ranking unchanged.
+    Known risk, measured by `analyze_entity_signal`: golds sometimes contain
+    the query's neighboring citations (directional co-citation containment),
+    so false demotions are expected and the paired test decides the sign.
+    """
+
+    name: ClassVar[str] = "CitationDemotion"
+    DEMOTION: ClassVar[float] = 1_000.0
+
+    def __init__(self, min_shared: int = 1) -> None:
+        self.min_shared = min_shared
+
+    def rerank(self, query: str, hits: list[SearchHit]) -> list[SearchHit]:
+        if not hits:
+            return []
+        query_cites = set(_extract_reporter_citations(query))
+        if not query_cites:
+            return list(hits)
+        rescored = []
+        for hit in hits:
+            shared = sum(
+                1
+                for cite in _extract_reporter_citations(hit.text)
+                if cite in query_cites
+            )
+            if shared >= self.min_shared:
+                hit = hit.model_copy(update={"score": hit.score - self.DEMOTION})
+            rescored.append(hit)
+        rescored.sort(key=lambda h: h.score, reverse=True)
+        return rescored
+
+
+class ChainStrategy(RerankStrategy):
+    """Apply strategies in sequence over the same candidate pool.
+
+    Offset-based strategies (`DateDemotionStrategy`, `SpanPromotionStrategy`)
+    compose additively, so the chain order does not change the final ranking:
+    a candidate ends up at base score ± the offsets of every predicate that
+    fired, and one that is both promoted and demoted nets back to its
+    retrieval position.
+    """
+
+    name: ClassVar[str] = "Chain"
+
+    def __init__(self, strategies: Sequence[RerankStrategy]) -> None:
+        self._strategies = list(strategies)
+
+    def fingerprint(self) -> dict[str, Any]:
+        return {
+            "class": type(self).__name__,
+            "strategies": [s.fingerprint() for s in self._strategies],
+        }
+
+    def rerank(self, query: str, hits: list[SearchHit]) -> list[SearchHit]:
+        for strategy in self._strategies:
+            hits = strategy.rerank(query, hits)
+        return hits
+
+
+class SpanMatchStrategy(RerankStrategy):
+    """Client-side RRF of the incoming ranking with a fuzzy span ranking.
+
+    Scores candidates by center-weighted contiguous token runs (difflib
+    matching blocks >= `min_block`) shared with the focal window around the
+    query's REDACTED slot — the plagiarism-detection signal validated by
+    `analyze_span_signal` and its threshold sweep (radius 60, min_block 4-5,
+    center weighting). Fused like `FusedNgramStrategy`: zero-evidence
+    candidates tie at the bottom of the span ranking in incoming order, so
+    spans promote, never veto.
+    """
+
+    name: ClassVar[str] = "SpanMatch"
+
+    def __init__(
+        self,
+        window_radius: int = 60,
+        min_block: int = 4,
+        rrf_k: int = 60,
+    ) -> None:
+        self.window_radius = window_radius
+        self.min_block = min_block
+        self.rrf_k = rrf_k
+
+    def rerank(self, query: str, hits: list[SearchHit]) -> list[SearchHit]:
+        if not hits:
+            return []
+        matcher = SequenceMatcher(None, autojunk=False)
+        matcher.set_seq2(focal_window(norm_tokens(query), self.window_radius))
+        span = [
+            span_scores(matcher, norm_tokens(hit.text), self.min_block)["center"]
+            for hit in hits
+        ]
+        span_order = sorted(range(len(hits)), key=lambda i: (-span[i], i))
+        span_rank = {i: r for r, i in enumerate(span_order, start=1)}
+        fused = [
+            (1 / (self.rrf_k + i + 1) + 1 / (self.rrf_k + span_rank[i]), i)
+            for i in range(len(hits))
+        ]
+        fused.sort(key=lambda t: (-t[0], t[1]))
+        return [hits[i].model_copy(update={"score": score}) for score, i in fused]
 
 
 class OpenRouterRerankStrategy(RerankStrategy):
