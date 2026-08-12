@@ -1,9 +1,10 @@
 import hashlib
 import json
 import logging
+import time
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Callable, Sequence
+from typing import Any, TypeVar
 
 import numpy as np
 from fastembed import LateInteractionTextEmbedding, SparseTextEmbedding, TextEmbedding
@@ -25,6 +26,43 @@ from src.indexing import EmbeddingConfig
 from src.ngram_analysis import NgramSparseEncoder
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+_TRANSIENT_STATUSES = {429, 500, 502, 503, 504}
+_RETRY_ATTEMPTS = 4
+
+
+def _retry_transient(call: Callable[[], T]) -> T:
+    """Run `call`, retrying with backoff on transient cloud errors.
+
+    Retries network-level failures (`ResponseHandlingException`: timeouts,
+    dropped connections) and rate-limit/server statuses; any other
+    `UnexpectedResponse` re-raises immediately.
+    """
+    from qdrant_client.http.exceptions import (
+        ResponseHandlingException,
+        UnexpectedResponse,
+    )
+
+    for attempt in range(1, _RETRY_ATTEMPTS + 1):
+        try:
+            return call()
+        except (ResponseHandlingException, UnexpectedResponse) as exc:
+            status = getattr(exc, "status_code", None)
+            transient = (
+                isinstance(exc, ResponseHandlingException)
+                or status in _TRANSIENT_STATUSES
+            )
+            if attempt == _RETRY_ATTEMPTS or not transient:
+                raise
+            delay = 2**attempt
+            logger.warning(
+                f"transient Qdrant error (attempt {attempt}/{_RETRY_ATTEMPTS}), "
+                f"retrying in {delay}s: {exc}"
+            )
+            time.sleep(delay)
+    raise RuntimeError("unreachable")
 
 
 class SearchHit(BaseModel):
@@ -80,6 +118,16 @@ class Searcher(ABC):
     @abstractmethod
     def search(self, query: str, limit: int = 10) -> list[SearchHit]:
         """Return the top-`limit` hits ranked by relevance to `query`."""
+
+    def _query_points(self, **kwargs: Any) -> Any:
+        """`client.query_points` with transient-error retry."""
+        return _retry_transient(lambda: self.client.query_points(**kwargs))
+
+    def _query_points_groups(self, **kwargs: Any) -> Any:
+        """`client.query_points_groups` with transient-error retry."""
+        return _retry_transient(
+            lambda: self.client.query_points_groups(**kwargs)
+        )
 
     @abstractmethod
     def fingerprint(self) -> dict[str, Any]:
@@ -321,7 +369,7 @@ class DenseSearcher(Searcher):
         self.cloud_inference = client.cloud_inference
 
     def search(self, query: str, limit: int = 10) -> list[SearchHit]:
-        result = self.client.query_points(
+        result = self._query_points(
             collection_name=self.collection_name,
             query=self._query_value(self.embedding, query),
             using=self.embedding.name,
@@ -367,7 +415,7 @@ class SparseSearcher(Searcher):
         self.cloud_inference = client.cloud_inference
 
     def search(self, query: str, limit: int = 10) -> list[SearchHit]:
-        result = self.client.query_points(
+        result = self._query_points(
             collection_name=self.collection_name,
             query=self._query_value(self.embedding, query),
             using=self.embedding.name,
@@ -423,7 +471,7 @@ class HybridSearcher(Searcher):
             self._build_prefetch(cfg, query, prefetch_limit)
             for cfg in self.embeddings
         ]
-        result = self.client.query_points(
+        result = self._query_points(
             collection_name=self.collection_name,
             prefetch=prefetches,
             query=FusionQuery(fusion=self.fusion),
@@ -490,7 +538,7 @@ class GroupedHybridSearcher(HybridSearcher):
             self._build_prefetch(cfg, query, prefetch_limit)
             for cfg in self.embeddings
         ]
-        result = self.client.query_points_groups(
+        result = self._query_points_groups(
             collection_name=self.collection_name,
             prefetch=prefetches,
             query=FusionQuery(fusion=self.fusion),
@@ -571,7 +619,7 @@ class FormulaGroupedSearcher(GroupedHybridSearcher):
                     limit=prefetch_limit,
                 )
             ]
-        result = self.client.query_points_groups(
+        result = self._query_points_groups(
             collection_name=self.collection_name,
             prefetch=prefetch_arg,
             query=top_query,
@@ -629,7 +677,7 @@ class HybridRerankSearcher(Searcher):
             query=FusionQuery(fusion=self.fusion),
             limit=pool,
         )
-        result = self.client.query_points(
+        result = self._query_points(
             collection_name=self.collection_name,
             prefetch=[fused],
             query=self._query_value(self.rerank, query),
