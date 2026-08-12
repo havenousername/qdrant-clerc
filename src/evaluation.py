@@ -38,9 +38,13 @@ logger = logging.getLogger(__name__)
 
 
 class RetrievalMetric(StrEnum):
+    NDCG_5 = "ndcg@5"
     NDCG_10 = "ndcg@10"
     RECALL_10 = "recall@10"
     MRR_10 = "mrr@10"
+    NDCG_20 = "ndcg@20"
+    RECALL_20 = "recall@20"
+    MRR_20 = "mrr@20"
     NDCG_100 = "ndcg@100"
     MRR_100 = "mrr@100"
     RECALL_100 = "recall@100"
