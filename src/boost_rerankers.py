@@ -18,8 +18,11 @@ from qdrant_client.models import (
     FusionQuery,
     MatchValue,
     MultExpression,
+    Range,
     SumExpression,
 )
+
+from src.date_analysis import max_cite_year
 
 _REPORTER_RE = re.compile(
     r"\d+\s+(?:U\.S\.|S\.\s?Ct\.|F\.(?:2d|3d)?|F\.\s?Supp\.(?:\s?2d)?"
@@ -100,6 +103,39 @@ class BoostReranker(Reranker, ABC):
         if not terms:
             return FusionQuery(fusion=Fusion.RRF)
         return FormulaQuery(formula=SumExpression(sum=["$score", *terms]))
+
+
+class DateDemotionReranker(BoostReranker):
+    """Server-side temporal-precedence demotion via the `max_cite_year` payload.
+
+    Mirrors `rerank.DateDemotionStrategy`: candidates whose indexed
+    `max_cite_year` exceeds the query's proxy year by more than `margin` get
+    `-weight` added to the fused `$score`. RRF scores sit around 0.03, so
+    the default weight sinks violators below every non-violator while each
+    block keeps its relative order. Candidates without the payload field
+    never match the Range condition; a query without an extractable year
+    yields no terms and falls back to plain RRF (`BoostReranker` contract).
+    """
+
+    weight: float = 1.0
+    margin: int = 0
+    year_field: str = "max_cite_year"
+
+    def boost_terms(self, query: str) -> list[Expression]:
+        query_year = max_cite_year(query)
+        if query_year == 0:
+            return []
+        return [
+            MultExpression(
+                mult=[
+                    -self.weight,
+                    FieldCondition(
+                        key=self.year_field,
+                        range=Range(gt=query_year + self.margin),
+                    ),
+                ]
+            )
+        ]
 
 
 class CitationOverlapReranker(BoostReranker):
